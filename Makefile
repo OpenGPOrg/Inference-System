@@ -1,7 +1,8 @@
 BUILD_DIR := build
 NPROC     := $(shell nproc 2>/dev/null || echo 4)
+PYTHON    ?= python3
 
-.PHONY: all build clean distclean
+.PHONY: all build python clean distclean
 
 all: build
 
@@ -9,6 +10,10 @@ build:
 	@if [ ! -f "$(BUILD_DIR)/CMakeCache.txt" ]; then \
 		cmake -B $(BUILD_DIR) -DCMAKE_BUILD_TYPE=Release; \
 	fi
+	cmake --build $(BUILD_DIR) -j$(NPROC)
+
+python:
+	cmake -B $(BUILD_DIR) -DCMAKE_BUILD_TYPE=Release -DOPENGP_PYTHON=ON -DPython_EXECUTABLE=$(PYTHON)
 	cmake --build $(BUILD_DIR) -j$(NPROC)
 
 # Clean ONLY OpenGP compiled objects/libraries/binaries; preserve CMake build files & vendor GGML/CUDA/Vulkan
@@ -20,7 +25,8 @@ clean:
 	      $(BUILD_DIR)/opengp_perception \
 	      $(BUILD_DIR)/opengp_reasoner \
 	      $(BUILD_DIR)/opengp_reasoning \
-	      $(BUILD_DIR)/opengp_infer
+	      $(BUILD_DIR)/opengp_infer \
+	      $(BUILD_DIR)/opengp_native*.so
 
 # Full wipe including compiled vendor GGML/CUDA/Vulkan libraries
 distclean:

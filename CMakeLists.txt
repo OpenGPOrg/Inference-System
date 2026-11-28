@@ -5,16 +5,15 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+option(OPENGP_PYTHON "Build optional Python pybind11 module (opengp_native)" OFF)
+if (OPENGP_PYTHON)
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+endif()
+
 # -----------------------------------------------------------------------------
 # 1. Self-Contained Vendor: GGML & GGUF (In-Tree)
 # -----------------------------------------------------------------------------
 add_subdirectory(vendor/ggml)
-
-# Include directories: local headers and vendor GGML headers
-include_directories(
-    "${CMAKE_CURRENT_SOURCE_DIR}/include"
-    "${CMAKE_CURRENT_SOURCE_DIR}/vendor/ggml/include"
-)
 
 # -----------------------------------------------------------------------------
 # 2. Modular Perception Engine Core Library
@@ -28,6 +27,10 @@ add_library(opengp_perception_core STATIC
     src/perception/perception_pipeline.cpp
 )
 
+target_include_directories(opengp_perception_core PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/vendor/ggml/include"
+)
 target_link_libraries(opengp_perception_core PUBLIC ggml)
 
 # -----------------------------------------------------------------------------
@@ -47,8 +50,12 @@ add_library(opengp_reasoner_core STATIC
     src/reasoner/recurrent_cache.cpp
     src/reasoner/layer_graph.cpp
     src/reasoner/reasoner_engine.cpp
+    src/reasoner/system_probe.cpp
 )
 
+target_include_directories(opengp_reasoner_core PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
 target_link_libraries(opengp_reasoner_core PUBLIC ggml opengp_perception_core)
 
 # -----------------------------------------------------------------------------
@@ -67,6 +74,9 @@ add_library(opengp_responder_core STATIC
     src/responder/responder_engine.cpp
 )
 
+target_include_directories(opengp_responder_core PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
 target_link_libraries(opengp_responder_core PUBLIC ggml opengp_perception_core opengp_reasoner_core)
 
 # -----------------------------------------------------------------------------
@@ -74,3 +84,45 @@ target_link_libraries(opengp_responder_core PUBLIC ggml opengp_perception_core o
 # -----------------------------------------------------------------------------
 add_executable(opengp_infer src/responder/main_infer.cpp)
 target_link_libraries(opengp_infer PRIVATE opengp_responder_core)
+
+# -----------------------------------------------------------------------------
+# 8. Optional Python Bindings (pybind11 -> opengp_native)
+# -----------------------------------------------------------------------------
+if (OPENGP_PYTHON)
+    find_package(Python 3.10 COMPONENTS Interpreter Development.Module REQUIRED)
+
+    find_package(pybind11 CONFIG QUIET)
+    if (NOT pybind11_FOUND)
+        execute_process(
+            COMMAND "${Python_EXECUTABLE}" -c "import pybind11; print(pybind11.get_cmake_dir())"
+            OUTPUT_VARIABLE _PYBIND11_CMAKE_DIR
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET
+            RESULT_VARIABLE _PYBIND11_PY_RC
+        )
+        if (_PYBIND11_PY_RC EQUAL 0 AND EXISTS "${_PYBIND11_CMAKE_DIR}")
+            list(APPEND CMAKE_PREFIX_PATH "${_PYBIND11_CMAKE_DIR}")
+            find_package(pybind11 CONFIG QUIET)
+        endif()
+    endif()
+    if (NOT pybind11_FOUND)
+        include(FetchContent)
+        FetchContent_Declare(
+            pybind11
+            GIT_REPOSITORY https://github.com/pybind/pybind11.git
+            GIT_TAG v2.13.6
+        )
+        FetchContent_MakeAvailable(pybind11)
+    endif()
+
+    pybind11_add_module(opengp_native MODULE python/bindings.cpp)
+    target_link_libraries(opengp_native PRIVATE
+        opengp_perception_core
+        opengp_reasoner_core
+        opengp_responder_core
+    )
+    set_target_properties(opengp_native PROPERTIES
+        CXX_VISIBILITY_PRESET "hidden"
+        VISIBILITY_INLINES_HIDDEN ON
+    )
+endif()

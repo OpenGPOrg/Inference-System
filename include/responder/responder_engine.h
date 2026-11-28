@@ -30,6 +30,7 @@ public:
 
     // Project hidden_vec [d_model] to logits, apply Sampler, and return chosen Token ID
     int32_t sample_next(const float * hidden_vec, const std::vector<int32_t> & recent_tokens);
+    void    configure_sampler(const SamplerConfig & config) { sampler_.configure(config); }
 
     // Dynamic EOT check against TokenizerConfig::eot_token_ids (model-agnostic)
     bool is_stop_token(int32_t token_id) const;
