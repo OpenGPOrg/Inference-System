@@ -74,6 +74,12 @@ def resolve_mesh_flavor(args: argparse.Namespace) -> str | None:
     return None if args.gpu_flavor == "auto" else args.gpu_flavor
 
 
+def prompt_for_iteration(prompt: str, iteration: int, bust_prefix_cache: bool) -> str:
+    if not bust_prefix_cache:
+        return prompt
+    return f"[bench-run-{iteration:04d}] {prompt}"
+
+
 @dataclass
 class RunResult:
     iteration: int
@@ -167,10 +173,9 @@ def benchmark_opengp(args: argparse.Namespace) -> BackendSummary:
             reason=f"Binary not found: {binary} (build with: make -C {INFERENCE_SYSTEM_DIR})",
         )
 
-    cmd = [
+    base_cmd = [
         str(binary),
         "--model", str(args.model),
-        "--prompt", args.prompt,
         "--max-tokens", str(args.max_tokens),
         "--ctx-size", str(args.ctx_size),
         "--kv-precision", args.kv_precision,
@@ -179,9 +184,9 @@ def benchmark_opengp(args: argparse.Namespace) -> BackendSummary:
         "--lm-head", args.device,
     ]
     if args.threads > 0:
-        cmd.extend(["--threads", str(args.threads)])
+        base_cmd.extend(["--threads", str(args.threads)])
     if args.gpu_id is not None and args.device != "cpu":
-        cmd.extend(["--gpu-id", str(args.gpu_id)])
+        base_cmd.extend(["--gpu-id", str(args.gpu_id)])
 
     env = os.environ.copy()
     if args.device == "cpu":
@@ -219,6 +224,8 @@ def benchmark_opengp(args: argparse.Namespace) -> BackendSummary:
     runs: list[RunResult] = []
     for i in range(1, args.iterations + 1):
         print(f"  [Run {i}/{args.iterations}] ", end="", flush=True)
+        iter_prompt = prompt_for_iteration(args.prompt, i, not args.allow_prefix_cache)
+        cmd = base_cmd + ["--prompt", iter_prompt]
         t0 = time.perf_counter()
         proc = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         wall_ms = (time.perf_counter() - t0) * 1000.0
@@ -310,10 +317,11 @@ def benchmark_llama_cpp(args: argparse.Namespace) -> BackendSummary:
             text=True,
         )
 
-    cmd = base_cmd + ["-p", args.prompt, "-n", str(args.max_tokens)]
     runs: list[RunResult] = []
     for i in range(1, args.iterations + 1):
         print(f"  [Run {i}/{args.iterations}] ", end="", flush=True)
+        iter_prompt = prompt_for_iteration(args.prompt, i, not args.allow_prefix_cache)
+        cmd = base_cmd + ["-p", iter_prompt, "-n", str(args.max_tokens)]
         t0 = time.perf_counter()
         proc = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         wall_ms = (time.perf_counter() - t0) * 1000.0
@@ -551,9 +559,10 @@ def benchmark_mesh_llm(args: argparse.Namespace) -> BackendSummary:
         runs: list[RunResult] = []
         for i in range(1, args.iterations + 1):
             print(f"  [Run {i}/{args.iterations}] ", end="", flush=True)
+            iter_prompt = prompt_for_iteration(args.prompt, i, not args.allow_prefix_cache)
             try:
                 res = _stream_chat_completion(
-                    "127.0.0.1", args.mesh_port, model_id, args.prompt, args.max_tokens
+                    "127.0.0.1", args.mesh_port, model_id, iter_prompt, args.max_tokens
                 )
                 res.iteration = i
                 print(
@@ -671,6 +680,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--llama-cpp-bin", type=Path, default=DEFAULT_LLAMA_CPP_BIN, help="Path to llama-completion")
     parser.add_argument("--mesh-llm-bin", type=Path, default=DEFAULT_MESH_LLM_BIN, help="Path to mesh-llm")
     parser.add_argument("--mesh-port", type=int, default=19337, help="Port for local mesh-llm server")
+    parser.add_argument(
+        "--allow-prefix-cache",
+        action="store_true",
+        help="Reuse identical prompt across runs (allows persistent servers like mesh-llm to hit KV prefix cache)",
+    )
     parser.add_argument("--json-out", type=Path, default=None, help="Optional JSON output file path")
     parser.add_argument("-v", "--verbose", action="store_true", help="Print failure details and keep server logs")
     return parser.parse_args()
@@ -719,6 +733,7 @@ def main() -> int:
                 "gpu_layers": args.gpu_layers,
                 "gpu_id": args.gpu_id,
                 "kv_precision": args.kv_precision,
+                "allow_prefix_cache": args.allow_prefix_cache,
                 "iterations": args.iterations,
                 "warmup": args.warmup,
                 "max_tokens": args.max_tokens,
