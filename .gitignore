@@ -21,3 +21,6 @@ models/*
 # Logs & temp
 *.log
 /tmp/
+
+#pycache 
+__pycache__/
