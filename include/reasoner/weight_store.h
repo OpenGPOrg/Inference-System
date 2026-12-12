@@ -79,7 +79,9 @@ public:
               const LayerRange &    range,
               ggml_backend_t        backend,
               bool                  is_gpu,
-              size_t                available_vram_bytes);
+              size_t                available_vram_bytes,
+              SingleNodeLmHeadMode  lm_head_mode   = SingleNodeLmHeadMode::DISABLED,
+              bool                  is_vulkan_igpu = false);
 
     // Returns layer weights ready for compute on `backend` (local_layer_idx in [0 .. get_n_local_layers() - 1])
     const LayerWeights & prepare_layer(int local_layer_idx);
@@ -90,6 +92,16 @@ public:
     const struct ggml_tensor * get_output_norm() const { return output_norm_; }
     const struct ggml_tensor * get_rope_freqs() const { return rope_freqs_; }
     const struct ggml_tensor * get_lm_head() const { return lm_head_; }
+    const struct ggml_tensor * get_host_lm_head() const { return host_lm_head_; }
+    const struct ggml_tensor * get_token_embd() const { return token_embd_; }
+    const struct ggml_tensor * get_host_token_embd() const { return host_token_embd_; }
+    const void *               get_host_token_embd_data() const { return host_token_embd_ ? host_token_embd_->data : nullptr; }
+
+    bool   is_lm_head_on_backend() const { return lm_head_on_backend_; }
+    bool   is_token_embd_on_backend() const { return token_embd_on_backend_; }
+    bool   is_lm_head_tied() const { return is_lm_head_tied_; }
+    size_t get_vocab_size() const { return vocab_size_; }
+    size_t get_lm_head_bytes() const { return lm_head_bytes_; }
 
     const LayerRange & get_layer_range() const { return range_; }
     int    get_n_local_layers() const { return n_local_layers_; }
@@ -116,6 +128,7 @@ private:
 
     struct ggml_tensor * host_output_norm_ = nullptr;
     struct ggml_tensor * host_rope_freqs_  = nullptr;
+    struct ggml_tensor * host_token_embd_  = nullptr;
     struct ggml_tensor * host_lm_head_     = nullptr;
 
     // Compute-ready weights (pointing either to host_layers_ on CPU or GPU resident/staging buffers)
@@ -133,9 +146,18 @@ private:
     // Global backend weights (output_norm + optional rope_freqs)
     struct ggml_context *  global_ctx_   = nullptr;
     ggml_backend_buffer_t  global_buf_   = nullptr;
+    struct ggml_context *  lm_head_ctx_  = nullptr;
+    ggml_backend_buffer_t  lm_head_buf_  = nullptr;
     struct ggml_tensor *   output_norm_  = nullptr;
     struct ggml_tensor *   rope_freqs_   = nullptr;
+    struct ggml_tensor *   token_embd_   = nullptr;
     struct ggml_tensor *   lm_head_      = nullptr;
+
+    bool   lm_head_on_backend_    = false;
+    bool   token_embd_on_backend_ = false;
+    bool   is_lm_head_tied_       = false;
+    size_t vocab_size_            = 0;
+    size_t lm_head_bytes_         = 0;
 
     int    n_resident_layers_  = 0;
     int    n_streamed_layers_  = 0;

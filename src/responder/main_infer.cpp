@@ -18,6 +18,7 @@ using opengp::reasoner::ReasoningEngine;
 using opengp::reasoner::ReasoningOptions;
 using opengp::reasoner::ReasoningOutput;
 using opengp::reasoner::RopeTypeOverride;
+using opengp::reasoner::SingleNodeLmHeadMode;
 using opengp::responder::LmHeadDevice;
 using opengp::responder::RespondingEngine;
 using opengp::responder::RespondingOptions;
@@ -47,7 +48,7 @@ void print_usage(const char * prog) {
               << "  --top-k <N>              Top-K cutoff (0 = disabled, default: 40)\n"
               << "  --top-p <f>              Top-P nucleus cutoff (default: 0.90)\n"
               << "  --min-p <f>              Min-P cutoff (default: 0.05)\n"
-              << "  --repeat-penalty <f>     Repetition penalty (1.0 = off, default: 1.10)\n"
+              << "  --repeat-penalty <f>     Repetition penalty (1.0 = off, default: 1.00)\n"
               << "  --repeat-last-n <N>      Repetition lookback window (default: 64)\n"
               << "  --seed <N>               PRNG seed (0 = random, default: 0)\n"
               << "  --help                   Show this help message\n";
@@ -59,6 +60,147 @@ bool run_generation_turn(PerceptionPipeline &       perception,
                          const std::string &        prompt,
                          const std::string &        system_prompt,
                          size_t                     max_tokens) {
+    // Monolithic Single-Node Fused Fast Path (1 graph, 1 sync per token, async GPU decode pipelining)
+    if (reasoning.is_lm_head_fused()) {
+        const bool tok_embd_fused = reasoning.is_token_embd_fused();
+        PerceptionOutput p_out;
+        if (!perception.process(prompt, p_out, system_prompt, /*embed_tokens=*/!tok_embd_fused)) {
+            std::cerr << "[-] Perception failed\n";
+            return false;
+        }
+
+        reasoning.reset_kv_cache();
+        responding.reset();
+
+        const bool use_argmax = responding.is_greedy_argmax_eligible() && reasoning.is_argmax_fused();
+        int32_t    next_id    = -1;
+        double     prefill_ms = 0.0;
+
+        if (!reasoning.forward_single_node(
+                p_out.token_ids.data(),
+                tok_embd_fused ? nullptr : p_out.H_0.data(),
+                p_out.pos_ids.data(),
+                p_out.n_tokens,
+                use_argmax,
+                next_id,
+                use_argmax ? nullptr : &responding.logits_buffer(),
+                &prefill_ms)) {
+            std::cerr << "[-] Single-node prefill failed\n";
+            return false;
+        }
+
+        std::vector<int32_t> recent_tokens = p_out.token_ids;
+        std::vector<float>   next_emb(tok_embd_fused ? 0 : p_out.d_model);
+
+        auto t_decode_start = std::chrono::high_resolution_clock::now();
+        if (!use_argmax) {
+            next_id = responding.sample_from_logits(responding.logits_buffer(), recent_tokens);
+        }
+
+        size_t       generated_tokens = 0;
+        size_t       decode_steps     = 0;
+        const char * stop_reason      = "max_tokens";
+
+        for (size_t step = 0; max_tokens == 0 || step < max_tokens; ++step) {
+            if (next_id < 0) {
+                reasoning.sync_pending_async();
+                std::cerr << "\n[-] Sampling failed\n";
+                return false;
+            }
+            if (responding.is_stop_token(next_id)) {
+                stop_reason = "EOT";
+                break;
+            }
+
+            const bool at_max    = (max_tokens > 0 && (generated_tokens + 1) >= max_tokens);
+            const bool at_ctx    = (reasoning.get_kv_cache().get_n_past() >= reasoning.get_kv_cache().get_capacity());
+            const bool need_more = !at_max && !at_ctx;
+
+            // Async GPU Decode Pipelining: launch step t+1 on GPU BEFORE host detokenization & stdout flush of token t
+            if (need_more && use_argmax && reasoning.is_gpu_active()) {
+                if (!tok_embd_fused && !perception.embed_token(next_id, next_emb.data())) {
+                    std::cerr << "\n[-] Single-token embedding failed for ID " << next_id << "\n";
+                    return false;
+                }
+                const int32_t next_pos = static_cast<int32_t>(reasoning.get_kv_cache().get_n_past());
+                if (!reasoning.enqueue_decode_single_node_argmax(
+                        next_id, tok_embd_fused ? nullptr : next_emb.data(), next_pos)) {
+                    std::cerr << "\n[-] Async GPU decode enqueue failed\n";
+                    return false;
+                }
+                decode_steps++;
+            }
+
+            std::string piece = responding.decode_token(next_id);
+            std::cout << piece << std::flush;
+
+            recent_tokens.push_back(next_id);
+            generated_tokens++;
+
+            if (!need_more) {
+                stop_reason = at_max ? "max_tokens" : "ctx_limit";
+                break;
+            }
+
+            if (reasoning.is_async_decode_in_flight()) {
+                if (!reasoning.wait_decode_single_node_argmax(next_id)) {
+                    std::cerr << "\n[-] Async GPU decode wait failed\n";
+                    return false;
+                }
+            } else {
+                if (!tok_embd_fused && !perception.embed_token(next_id, next_emb.data())) {
+                    std::cerr << "\n[-] Single-token embedding failed for ID " << next_id << "\n";
+                    return false;
+                }
+                const int32_t next_pos = static_cast<int32_t>(reasoning.get_kv_cache().get_n_past());
+                int32_t       arg_out  = -1;
+                if (!reasoning.forward_single_node(
+                        &next_id,
+                        tok_embd_fused ? nullptr : next_emb.data(),
+                        &next_pos,
+                        1,
+                        use_argmax,
+                        arg_out,
+                        use_argmax ? nullptr : &responding.logits_buffer(),
+                        nullptr)) {
+                    std::cerr << "\n[-] Single-node decode step failed\n";
+                    return false;
+                }
+                decode_steps++;
+                next_id = use_argmax
+                              ? arg_out
+                              : responding.sample_from_logits(responding.logits_buffer(), recent_tokens);
+            }
+        }
+
+        std::string tail = responding.flush();
+        if (!tail.empty()) {
+            std::cout << tail;
+        }
+        std::cout << std::endl;
+
+        auto   t_decode_end = std::chrono::high_resolution_clock::now();
+        double decode_ms    = std::chrono::duration<double, std::milli>(t_decode_end - t_decode_start).count();
+
+        const size_t reported_decode_toks = (decode_steps > 0) ? decode_steps : generated_tokens;
+        double       prefill_tps          = (prefill_ms > 0.0) ? (p_out.n_tokens * 1000.0 / prefill_ms) : 0.0;
+        double       decode_tps           = (decode_ms > 0.0 && decode_steps > 0)
+                                                ? (decode_steps * 1000.0 / decode_ms)
+                                                : 0.0;
+
+        std::cout << "-----------------------------------------------------------------\n";
+        std::cout << "[Stats] Prefill : " << p_out.n_tokens << " tokens in "
+                  << std::fixed << std::setprecision(1) << prefill_ms << " ms ("
+                  << std::setprecision(1) << prefill_tps << " tok/s)\n";
+        std::cout << "[Stats] Decode  : " << reported_decode_toks << " tokens in "
+                  << std::setprecision(1) << decode_ms << " ms ("
+                  << std::setprecision(2) << decode_tps << " tok/s) | Stop: " << stop_reason << "\n";
+        std::cout << "[Stats] KV Cache: " << reasoning.get_kv_cache().get_n_past() << " / "
+                  << reasoning.get_kv_cache().get_capacity() << " tokens ("
+                  << std::setprecision(2) << (reasoning.get_kv_cache().total_bytes() / (1024.0 * 1024.0)) << " MB)\n";
+        return true;
+    }
+
     // 1. Phase 1: Perception -> H_0 [n_tokens x d_model]
     PerceptionOutput p_out;
     if (!perception.process(prompt, p_out, system_prompt)) {
@@ -162,7 +304,9 @@ int main(int argc, char ** argv) {
     bool              interactive = false;
     size_t            max_tokens  = 256;
     ReasoningOptions  r_opts;
+    r_opts.single_node_lm_head    = SingleNodeLmHeadMode::AUTO;
     RespondingOptions p3_opts;
+    bool              lm_head_explicit = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -206,9 +350,10 @@ int main(int argc, char ** argv) {
             else { std::fprintf(stderr, "Unknown --device '%s'\n", d.c_str()); return 1; }
         } else if (arg == "--lm-head") {
             std::string d = need_val("--lm-head");
-            if      (d == "auto") p3_opts.lm_head_device = LmHeadDevice::AUTO;
-            else if (d == "gpu")  p3_opts.lm_head_device = LmHeadDevice::GPU;
-            else if (d == "cpu")  p3_opts.lm_head_device = LmHeadDevice::CPU;
+            lm_head_explicit = true;
+            if      (d == "auto") { p3_opts.lm_head_device = LmHeadDevice::AUTO; r_opts.single_node_lm_head = SingleNodeLmHeadMode::AUTO; }
+            else if (d == "gpu")  { p3_opts.lm_head_device = LmHeadDevice::GPU;  r_opts.single_node_lm_head = SingleNodeLmHeadMode::GPU; }
+            else if (d == "cpu")  { p3_opts.lm_head_device = LmHeadDevice::CPU;  r_opts.single_node_lm_head = SingleNodeLmHeadMode::CPU; }
             else { std::fprintf(stderr, "Unknown --lm-head '%s'\n", d.c_str()); return 1; }
         } else if (arg == "--kv-precision") {
             std::string p = need_val("--kv-precision");
@@ -239,34 +384,47 @@ int main(int argc, char ** argv) {
         prompt = "What is the capital of France? Answer concisely.";
     }
 
+    if (r_opts.device == DevicePreference::CPU && !lm_head_explicit) {
+        p3_opts.lm_head_device     = LmHeadDevice::CPU;
+        r_opts.single_node_lm_head = SingleNodeLmHeadMode::CPU;
+    }
+
     std::cout << "=================================================================\n";
     std::cout << "        OPENGP END-TO-END INFERENCE ENGINE (PHASE 1 -> 3)        \n";
     std::cout << "=================================================================\n";
     std::cout << "Model : " << model_path << "\n";
 
-    // Phase 1
+    // Phase 1 (metadata + BPE/SPM tables only; binds directly to WeightStore's single GGUF mmap below)
     PerceptionPipeline perception;
-    if (!perception.initialize(model_path)) {
+    if (!perception.initialize(model_path, /*mmap_embeddings=*/false)) {
         std::cerr << "[-] Phase 1 (Perception) initialization failed\n";
         return 1;
     }
 
-    // Phase 2
+    // Phase 2 (single GGUF mmap + optional OOM-safe fused LM Head / tied token_embd)
     ReasoningEngine reasoning;
     if (!reasoning.initialize(model_path, r_opts)) {
         std::cerr << "[-] Phase 2 (Reasoning) initialization failed\n";
         return 1;
     }
+    perception.bind_embed_data(reasoning.get_weight_store().get_host_token_embd_data());
 
-    // Phase 3 (initialized after Reasoning so AUTO lm_head checks actual remaining free VRAM
-    // and can borrow ReasoningEngine's GPU backend without creating a duplicate CUDA/Vulkan context)
-    p3_opts.shared_gpu_backend = reasoning.get_gpu_backend();
-    p3_opts.shared_gpu_label   = reasoning.get_backend_name();
-    p3_opts.shared_is_igpu     = reasoning.is_igpu_active();
+    // Phase 3 (zero-mmap fused mode when LM Head is fused in ReasoningEngine; fallback LmHead otherwise)
     RespondingEngine responding;
-    if (!responding.initialize(model_path, perception, p3_opts)) {
-        std::cerr << "[-] Phase 3 (Responding) initialization failed\n";
-        return 1;
+    if (reasoning.is_lm_head_fused()) {
+        if (!responding.initialize_fused(
+                perception, reasoning.get_weight_store().get_vocab_size(), p3_opts.sampler)) {
+            std::cerr << "[-] Phase 3 (Responding fused) initialization failed\n";
+            return 1;
+        }
+    } else {
+        p3_opts.shared_gpu_backend = reasoning.get_gpu_backend();
+        p3_opts.shared_gpu_label   = reasoning.get_backend_name();
+        p3_opts.shared_is_igpu     = reasoning.is_igpu_active();
+        if (!responding.initialize(model_path, perception, p3_opts)) {
+            std::cerr << "[-] Phase 3 (Responding) initialization failed\n";
+            return 1;
+        }
     }
 
     reasoning.get_config().print_summary();
@@ -274,9 +432,11 @@ int main(int argc, char ** argv) {
     const auto & ws  = reasoning.get_weight_store();
     const auto & kv  = reasoning.get_kv_cache();
     const auto & ssm = reasoning.get_recurrent_cache();
-    const auto & lm  = responding.get_lm_head();
-    std::cout << "[Perception] Device : Host RAM mmap (0.00 MB VRAM) | ["
-              << emb.get_vocab_size() << " x " << emb.get_d_model() << "] ("
+    std::cout << "[Perception] Device : "
+              << (reasoning.is_token_embd_fused()
+                      ? (reasoning.is_gpu_active() ? "On-Device get_rows (shared tied GPU weight)" : "Fused get_rows (shared Host mmap)")
+                      : "Shared Host RAM mmap (0.00 MB VRAM)")
+              << " | [" << emb.get_vocab_size() << " x " << emb.get_d_model() << "] ("
               << std::fixed << std::setprecision(1) << (emb.get_table_bytes() / (1024.0 * 1024.0))
               << " MB, " << ggml_type_name(emb.get_type()) << ")\n";
     std::cout << "[Reasoning]  Device : " << reasoning.get_backend_name();
@@ -284,17 +444,22 @@ int main(int argc, char ** argv) {
         std::cout << " (" << ws.get_n_resident_layers() << " resident, "
                   << ws.get_n_streamed_layers() << " streamed | "
                   << std::setprecision(1) << (ws.get_vram_used_bytes() / (1024.0 * 1024.0)) << " MB VRAM / "
-                  << (ws.get_total_weight_bytes() / (1024.0 * 1024.0)) << " MB total)";
+                  << (ws.get_total_weight_bytes() / (1024.0 * 1024.0)) << " MB layers)";
         if (reasoning.is_fused_graph_active()) {
             std::cout << " [fused";
             if (reasoning.is_flash_attn_active()) std::cout << "+FA";
             if (reasoning.is_swiglu_fused_active()) std::cout << "+SwiGLU";
             if (reasoning.is_set_rows_active()) std::cout << "+SetRows";
+            if (reasoning.is_lm_head_fused()) std::cout << "+LMHead";
+            if (reasoning.is_argmax_fused()) std::cout << "+Argmax";
             std::cout << "]";
         }
     } else {
-        std::cout << " (100% Host mmap, "
+        std::cout << " (100% single Host mmap, "
                   << std::setprecision(1) << (ws.get_total_weight_bytes() / (1024.0 * 1024.0)) << " MB)";
+        if (reasoning.is_lm_head_fused()) {
+            std::cout << " [monolithic+LMHead]";
+        }
     }
     const char * kv_mem_label = !reasoning.is_gpu_active()
         ? "Host RAM"
@@ -310,11 +475,20 @@ int main(int argc, char ** argv) {
                   << " | allocated=" << std::setprecision(2) << (ssm.total_bytes() / (1024.0 * 1024.0))
                   << " MB (" << ssm.get_n_ssm_layers() << " SSM layers, fixed O(1))\n";
     }
-    std::cout << "[LM Head]    Device : " << lm.get_backend_name()
-              << (lm.is_tied() ? " (tied token_embd)" : "")
-              << " | [" << lm.get_d_model() << " x " << lm.get_vocab_size() << "] ("
-              << std::fixed << std::setprecision(1) << (lm.get_weight_bytes() / (1024.0 * 1024.0))
-              << " MB)\n";
+    if (reasoning.is_lm_head_fused()) {
+        std::cout << "[LM Head]    Device : " << reasoning.get_backend_name() << " [fused]"
+                  << (ws.is_lm_head_tied() ? " (tied token_embd)" : "")
+                  << " | [" << reasoning.get_config().d_model << " x " << ws.get_vocab_size() << "] ("
+                  << std::fixed << std::setprecision(1) << (ws.get_lm_head_bytes() / (1024.0 * 1024.0))
+                  << " MB)\n";
+    } else {
+        const auto & lm = responding.get_lm_head();
+        std::cout << "[LM Head]    Device : " << lm.get_backend_name()
+                  << (lm.is_tied() ? " (tied token_embd)" : "")
+                  << " | [" << lm.get_d_model() << " x " << lm.get_vocab_size() << "] ("
+                  << std::fixed << std::setprecision(1) << (lm.get_weight_bytes() / (1024.0 * 1024.0))
+                  << " MB)\n";
+    }
     std::cout << "[Sampler]    "
               << std::defaultfloat << std::setprecision(6)
               << "temp=" << p3_opts.sampler.temperature

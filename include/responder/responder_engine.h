@@ -31,8 +31,24 @@ public:
                     const perception::PerceptionPipeline & perception,
                     const RespondingOptions &              options = RespondingOptions{});
 
+    // Zero-mmap, zero-allocation initialization when ReasoningEngine fuses LM Head into its single-node graph
+    bool initialize_fused(const perception::PerceptionPipeline & perception,
+                          size_t                                 vocab_size,
+                          const SamplerConfig &                  sampler_cfg = SamplerConfig{});
+
     // Project hidden_vec [d_model] to logits, apply Sampler, and return chosen Token ID
     int32_t sample_next(const float * hidden_vec, const std::vector<int32_t> & recent_tokens);
+
+    // Sample directly from precomputed logits [vocab_size] (used when LM Head is fused in ReasoningEngine)
+    int32_t sample_from_logits(std::vector<float> & logits, const std::vector<int32_t> & recent_tokens);
+
+    bool is_greedy_argmax_eligible() const {
+        const SamplerConfig & scfg = sampler_.get_config();
+        return scfg.temperature <= 0.0f && scfg.repeat_penalty <= 1.0f;
+    }
+
+    std::vector<float> & logits_buffer() { return logits_buf_; }
+    bool                 is_fused_mode() const { return fused_mode_; }
 
     // Dynamic EOT check against TokenizerConfig::eot_token_ids (model-agnostic)
     bool is_stop_token(int32_t token_id) const;
@@ -52,6 +68,7 @@ private:
     Detokenizer          detokenizer_;
     std::vector<int32_t> eot_token_ids_;
     std::vector<float>   logits_buf_;
+    bool                 fused_mode_     = false;
     bool                 is_initialized_ = false;
 };
 

@@ -15,8 +15,11 @@ public:
     EmbedTable();
     ~EmbedTable();
 
-    // Memory-map the GGUF file and inspect token_embd.weight
-    bool init_from_gguf(const char * filepath, struct gguf_context * gctx);
+    // Memory-map the GGUF file (or inspect metadata only when mmap_file=false) and inspect token_embd.weight
+    bool init_from_gguf(const char * filepath, struct gguf_context * gctx, bool mmap_file = true);
+
+    // Bind externally memory-mapped GGUF tensor data pointer (avoids duplicate GGUF mmap in single-node mode)
+    void bind_external_data(const void * external_tensor_data) { tensor_data_ = external_tensor_data; }
 
     // Gather rows for given token IDs and dequantize them to contiguous FP32 buffer
     // output buffer must be allocated of size: n_tokens * d_model * sizeof(float)

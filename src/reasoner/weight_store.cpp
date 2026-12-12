@@ -119,6 +119,14 @@ void WeightStore::cleanup() {
         ggml_free(resident_ctx_);
         resident_ctx_ = nullptr;
     }
+    if (lm_head_buf_) {
+        ggml_backend_buffer_free(lm_head_buf_);
+        lm_head_buf_ = nullptr;
+    }
+    if (lm_head_ctx_) {
+        ggml_free(lm_head_ctx_);
+        lm_head_ctx_ = nullptr;
+    }
     if (global_buf_) {
         ggml_backend_buffer_free(global_buf_);
         global_buf_ = nullptr;
@@ -140,15 +148,22 @@ void WeightStore::cleanup() {
         close(fd_);
         fd_ = -1;
     }
-    host_output_norm_  = nullptr;
-    host_rope_freqs_   = nullptr;
-    host_lm_head_      = nullptr;
-    output_norm_       = nullptr;
-    rope_freqs_        = nullptr;
-    lm_head_           = nullptr;
-    n_local_layers_    = 0;
-    n_resident_layers_ = 0;
-    n_streamed_layers_ = 0;
+    host_output_norm_      = nullptr;
+    host_rope_freqs_       = nullptr;
+    host_token_embd_       = nullptr;
+    host_lm_head_          = nullptr;
+    output_norm_           = nullptr;
+    rope_freqs_            = nullptr;
+    token_embd_            = nullptr;
+    lm_head_               = nullptr;
+    lm_head_on_backend_    = false;
+    token_embd_on_backend_ = false;
+    is_lm_head_tied_       = false;
+    vocab_size_            = 0;
+    lm_head_bytes_         = 0;
+    n_local_layers_        = 0;
+    n_resident_layers_     = 0;
+    n_streamed_layers_     = 0;
     host_layers_.clear();
     active_layers_.clear();
 }
@@ -195,7 +210,9 @@ bool WeightStore::init(const std::string &   gguf_filepath,
                        const LayerRange &    range,
                        ggml_backend_t        backend,
                        bool                  is_gpu,
-                       size_t                available_vram_bytes) {
+                       size_t                available_vram_bytes,
+                       SingleNodeLmHeadMode  lm_head_mode,
+                       bool                  is_vulkan_igpu) {
     cleanup();
     is_gpu_         = is_gpu;
     range_          = range;
@@ -258,9 +275,19 @@ bool WeightStore::init(const std::string &   gguf_filepath,
         }
     }
     host_rope_freqs_ = ggml_get_tensor(host_ctx_, "rope_freqs.weight");
+    host_token_embd_ = ggml_get_tensor(host_ctx_, "token_embd.weight");
     host_lm_head_    = ggml_get_tensor(host_ctx_, "output.weight");
     if (!host_lm_head_) {
-        host_lm_head_ = ggml_get_tensor(host_ctx_, "token_embd.weight");
+        host_lm_head_    = host_token_embd_;
+        is_lm_head_tied_ = (host_lm_head_ != nullptr);
+    } else {
+        is_lm_head_tied_ = false;
+    }
+    if (host_lm_head_) {
+        vocab_size_    = static_cast<size_t>(host_lm_head_->ne[1]);
+        lm_head_bytes_ = ggml_nbytes(host_lm_head_);
+    } else if (host_token_embd_) {
+        vocab_size_    = static_cast<size_t>(host_token_embd_->ne[1]);
     }
 
     host_layers_.resize(n_local_layers_);
@@ -336,17 +363,25 @@ bool WeightStore::init(const std::string &   gguf_filepath,
         max_layer_bytes_ = std::max(max_layer_bytes_, lw.total_bytes);
     }
 
-    // Keep lm_head pointing directly to mmap host memory (0 VRAM cost)
-    lm_head_ = host_lm_head_;
+    // Default: point token_embd & lm_head directly to mmap host memory (0 VRAM cost)
+    token_embd_            = host_token_embd_;
+    lm_head_               = host_lm_head_;
+    lm_head_on_backend_    = false;
+    token_embd_on_backend_ = false;
 
-    // 4. CPU Backend: zero-copy mmap pointers directly
+    const bool owns_full_model = (range_.start == 0 && range_.end == config.n_layers && need_output_norm);
+
+    // 4. CPU Backend: zero-copy mmap pointers directly (0 extra RAM, 1 single mmap)
     if (!is_gpu_) {
-        active_layers_     = host_layers_;
-        output_norm_       = host_output_norm_;
-        rope_freqs_        = host_rope_freqs_;
-        n_resident_layers_ = 0;
-        n_streamed_layers_ = 0;
-        vram_used_bytes_   = 0;
+        active_layers_         = host_layers_;
+        output_norm_           = host_output_norm_;
+        rope_freqs_            = host_rope_freqs_;
+        n_resident_layers_     = 0;
+        n_streamed_layers_     = 0;
+        vram_used_bytes_       = 0;
+        lm_head_on_backend_    = owns_full_model && (host_lm_head_ != nullptr) &&
+                                 (lm_head_mode == SingleNodeLmHeadMode::AUTO || lm_head_mode == SingleNodeLmHeadMode::CPU);
+        token_embd_on_backend_ = owns_full_model && (host_token_embd_ != nullptr);
         return true;
     }
 
@@ -460,6 +495,72 @@ bool WeightStore::init(const std::string &   gguf_filepath,
         }
         ggml_backend_buffer_set_usage(stage_buf_, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         vram_used_bytes_ += ggml_backend_buffer_get_size(stage_buf_);
+    }
+
+    // 6. Optional OOM-safe single-node GPU LM Head upload (only AFTER all layers fit as resident):
+    //    - In AUTO mode on Vulkan iGPU (shared system RAM), keep LM Head on zero-copy CPU mmap to preserve UMA headroom.
+    //    - In AUTO mode on discrete GPU / Metal, require >= 256 MB remaining free VRAM headroom after LM Head upload.
+    //    - When output.weight is tied to token_embd.weight, share the single GPU tensor for on-device get_rows (0 extra VRAM).
+    const bool try_gpu_lm_head =
+        owns_full_model && (n_streamed_layers_ == 0) && (host_lm_head_ != nullptr) &&
+        (lm_head_mode == SingleNodeLmHeadMode::GPU ||
+         (lm_head_mode == SingleNodeLmHeadMode::AUTO && !is_vulkan_igpu));
+
+    if (try_gpu_lm_head) {
+        const size_t lm_alloc = pad_up(ggml_backend_buft_get_alloc_size(buft, host_lm_head_), align) + align;
+        bool fits_vram = (lm_head_mode == SingleNodeLmHeadMode::GPU);
+
+        size_t free_vram = 0, total_vram = 0;
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        if (dev) {
+            ggml_backend_dev_memory(dev, &free_vram, &total_vram);
+        }
+
+        if (lm_head_mode == SingleNodeLmHeadMode::AUTO) {
+            constexpr size_t kLmHeadVramHeadroom = 256ULL * 1024ULL * 1024ULL;
+            fits_vram = (free_vram > lm_alloc + kLmHeadVramHeadroom);
+        } else if (is_vulkan_igpu) {
+            // Even under explicit --lm-head gpu, respect the 50% shared-memory safety ceiling on UMA iGPUs
+            constexpr size_t kIgpuSafetyMargin = 64ULL * 1024ULL * 1024ULL;
+            fits_vram = ((free_vram / 2) > lm_alloc + kIgpuSafetyMargin);
+        }
+
+        if (fits_vram) {
+            bool op_ok = false;
+            {
+                struct ggml_context * pctx = ggml_init({ ggml_tensor_overhead() * 8 + 1024, nullptr, true });
+                if (pctx) {
+                    struct ggml_tensor * pw  = clone_tensor_meta(pctx, host_lm_head_);
+                    struct ggml_tensor * pin = ggml_new_tensor_1d(pctx, GGML_TYPE_F32, config.d_model);
+                    struct ggml_tensor * pout = ggml_mul_mat(pctx, pw, pin);
+                    op_ok = ggml_backend_supports_op(backend, pout);
+                    ggml_free(pctx);
+                }
+            }
+
+            if (op_ok) {
+                lm_head_ctx_ = ggml_init({ ggml_tensor_overhead() * 4 + 1024, nullptr, true });
+                if (lm_head_ctx_) {
+                    struct ggml_tensor * gpu_lm = clone_tensor_meta(lm_head_ctx_, host_lm_head_);
+                    lm_head_buf_ = ggml_backend_alloc_ctx_tensors(lm_head_ctx_, backend);
+                    if (lm_head_buf_) {
+                        ggml_backend_buffer_set_usage(lm_head_buf_, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                        ggml_backend_tensor_set(gpu_lm, host_lm_head_->data, 0, ggml_nbytes(host_lm_head_));
+                        lm_head_            = gpu_lm;
+                        lm_head_on_backend_ = true;
+                        vram_used_bytes_   += ggml_backend_buffer_get_size(lm_head_buf_);
+
+                        if (is_lm_head_tied_) {
+                            token_embd_            = gpu_lm;
+                            token_embd_on_backend_ = true;
+                        }
+                    } else {
+                        ggml_free(lm_head_ctx_);
+                        lm_head_ctx_ = nullptr;
+                    }
+                }
+            }
+        }
     }
 
     return true;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -28,6 +29,14 @@ enum class RopeTypeOverride {
     NEOX  // Split-half pairs (GGML_ROPE_TYPE_NEOX = 2)
 };
 
+// Optional single-node monolithic LM Head fusion placement
+enum class SingleNodeLmHeadMode {
+    DISABLED, // Standalone Phase-2-only mode (opengp_reasoner / distributed ActivationPacket nodes)
+    AUTO,     // Fuse LM Head into single-node graph when all layers are resident & VRAM headroom permits
+    GPU,      // Prefer GPU LM Head fusion when GPU backend is active and all layers are resident
+    CPU       // Keep LM Head on zero-copy Host mmap (fuses on CPU backend; uses CPU LmHead when GPU active)
+};
+
 // Contiguous slice of Transformer blocks owned by this engine instance [start, end)
 struct LayerRange {
     int start            = 0;  // Inclusive global layer index
@@ -45,15 +54,16 @@ struct LayerRange {
 
 // Runtime-configurable options for the Reasoning Engine (zero hardcoded model limits)
 struct ReasoningOptions {
-    DevicePreference device           = DevicePreference::AUTO;
-    int              gpu_device_id    = -1;    // -1 = auto (CUDA: 0; Vulkan: first dGPU else first iGPU)
-    int              n_threads        = 0;     // 0 = auto-detect hardware concurrency
-    KVPrecision      kv_precision     = KVPrecision::F16;
-    size_t           ctx_size         = 512;   // Fixed upfront context size (halved at init if memory insufficient)
-    float            vram_utilization = 0.80f; // Fraction of free VRAM usable for resident weights + KV
-    RopeTypeOverride rope_type        = RopeTypeOverride::AUTO;
-    LayerRange       layers;                   // Subset of layers to load & execute (for modular/distributed nodes)
-    bool             verbose          = true;
+    DevicePreference     device              = DevicePreference::AUTO;
+    int                  gpu_device_id       = -1;    // -1 = auto (CUDA: 0; Vulkan: first dGPU else first iGPU)
+    int                  n_threads           = 0;     // 0 = auto-detect hardware concurrency
+    KVPrecision          kv_precision        = KVPrecision::F16;
+    size_t               ctx_size            = 512;   // Fixed upfront context size (halved at init if memory insufficient)
+    float                vram_utilization    = 0.80f; // Fraction of free VRAM usable for resident weights + KV
+    RopeTypeOverride     rope_type           = RopeTypeOverride::AUTO;
+    LayerRange           layers;                      // Subset of layers to load & execute (for modular/distributed nodes)
+    SingleNodeLmHeadMode single_node_lm_head = SingleNodeLmHeadMode::DISABLED;
+    bool                 verbose             = true;
 };
 
 // Model hyperparameters extracted dynamically from GGUF <arch>.* metadata
@@ -84,6 +94,9 @@ struct ModelConfig {
     int32_t nextn_predict_layers    = 0;
 
     bool is_hybrid_ssm() const { return ssm_state_size > 0 && ssm_inner_size > 0; }
+    float embd_scale() const {
+        return (arch.find("gemma") != std::string::npos) ? std::sqrt(static_cast<float>(d_model)) : 1.0f;
+    }
 
     bool load_from_gguf(const struct gguf_context * gctx, const ReasoningOptions & opts);
     void print_summary() const;

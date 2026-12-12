@@ -75,8 +75,26 @@ public:
     bool compute_logits_for_vector(const float *        hidden_vec,
                                    std::vector<float> & out_logits) const;
 
+    // Single-node monolithic execution (fuses optional get_rows(token_embd) + all layers +
+    // last-token output_norm + LM Head + optional on-device argmax into a single graph).
+    bool forward_single_node(const int32_t *      token_ids,
+                             const float *        H_0,
+                             const int32_t *      pos_ids,
+                             size_t               n_tokens,
+                             bool                 want_argmax,
+                             int32_t &            out_argmax_id,
+                             std::vector<float> * out_logits,
+                             double *             out_elapsed_ms = nullptr);
+
+    // Async GPU 1-token greedy decode pipeline (overlaps GPU step t+1 with host detokenize + stdout I/O of token t)
+    bool enqueue_decode_single_node_argmax(int32_t token_id, const float * H_0_single, int32_t pos_id);
+    bool wait_decode_single_node_argmax(int32_t & out_argmax_id);
+    bool is_async_decode_in_flight() const { return async_decode_in_flight_; }
+    void sync_pending_async();
+
     void reset_kv_cache();
     void truncate_kv_cache(size_t new_n_past) {
+        sync_pending_async();
         if (config_.is_hybrid_ssm()) {
             reset_kv_cache();
         } else {
@@ -99,6 +117,9 @@ public:
     bool               is_flash_attn_active() const { return gpu_use_flash_attn_; }
     bool               is_swiglu_fused_active() const { return gpu_use_swiglu_; }
     bool               is_set_rows_active() const { return gpu_use_set_rows_; }
+    bool               is_lm_head_fused() const { return use_fused_lm_head_; }
+    bool               is_token_embd_fused() const { return use_fused_lm_head_ && use_fused_token_embd_; }
+    bool               is_argmax_fused() const { return use_fused_lm_head_ && use_fused_argmax_; }
     ggml_backend_t     get_gpu_backend() const { return is_gpu_ ? backend_ : nullptr; }
     GpuBackendKind     get_backend_kind() const { return backend_kind_; }
     const std::string & get_backend_name() const { return backend_name_; }
@@ -110,6 +131,7 @@ private:
     void cleanup();
     void invalidate_decode_cache();
     void reserve_fused_scratch();
+    int  active_pad_kv_stride() const;
 
     bool initialize_impl(const std::string &      gguf_filepath,
                          const ReasoningOptions & options,
@@ -118,6 +140,16 @@ private:
     void probe_gpu_fused_ops();
     bool preflight_vulkan_ops(std::string & unsupported_desc);
     void warmup_gpu_backend();
+    bool execute_single_node_chunk(const int32_t *      token_ids,
+                                   const float *        H_in,
+                                   const int32_t *      pos_ids,
+                                   size_t               n_tokens,
+                                   size_t               n_past,
+                                   bool                 with_tail,
+                                   bool                 want_argmax,
+                                   bool                 sync_now,
+                                   int32_t *            out_argmax_id,
+                                   std::vector<float> * out_logits);
     bool forward_gpu_fused_prefix(int             n_fused,
                                   bool            apply_final_norm,
                                   const float *   H_in,
@@ -147,23 +179,35 @@ private:
     bool           gpu_use_flash_attn_    = false;
     bool           gpu_use_swiglu_        = false;
     bool           gpu_use_set_rows_      = false;
+    bool           use_fused_lm_head_     = false;
+    bool           use_fused_token_embd_  = false;
+    bool           use_fused_argmax_      = false;
     int            active_threads_        = 1;
     std::string    backend_name_;
 
-    // Cached 1-token decode graph (reused across 256-token KV buckets for CUDA Graph replay)
+    // Cached 1-token decode graph (reused across 256-token CUDA / 64-token Vulkan KV buckets)
     struct CachedDecodeGraph {
         struct ggml_context * gctx             = nullptr;
         LayerGraphIO          io;
         int                   n_fused          = 0;
         bool                  apply_final_norm = false;
+        bool                  use_token_embd   = false;
+        bool                  last_token_only  = false;
+        bool                  fuse_lm_head     = false;
+        bool                  compute_argmax   = false;
         int                   n_kv_read        = 0;
         bool                  allocated        = false;
     } decode_cache_;
 
-    // Reusable host staging buffers for async input uploads (alive until backend sync)
+    // Reusable host staging buffers for async input/output transfers (alive until backend sync)
     std::vector<int64_t>     kv_row_idx_buf_;
     std::vector<ggml_fp16_t> mask_f16_buf_;
     std::vector<float>       mask_f32_buf_;
+    std::vector<float>       pending_h_in_;
+    int32_t                  pending_token_id_       = 0;
+    int32_t                  pending_pos_id_         = 0;
+    int32_t                  pending_argmax_id_      = -1;
+    bool                     async_decode_in_flight_ = false;
 
     WeightStore         weights_;
     KVCache             kv_cache_;

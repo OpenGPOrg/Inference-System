@@ -9,7 +9,7 @@ namespace perception {
 PerceptionPipeline::PerceptionPipeline() = default;
 PerceptionPipeline::~PerceptionPipeline() = default;
 
-bool PerceptionPipeline::initialize(const std::string & gguf_filepath) {
+bool PerceptionPipeline::initialize(const std::string & gguf_filepath, bool mmap_embeddings) {
     model_filepath_ = gguf_filepath;
 
     struct gguf_init_params params = {
@@ -40,8 +40,8 @@ bool PerceptionPipeline::initialize(const std::string & gguf_filepath) {
         return false;
     }
 
-    // 4. Memory-map Embedding Table
-    if (!embed_table_.init_from_gguf(gguf_filepath.c_str(), gctx)) {
+    // 4. Memory-map Embedding Table (or inspect shape/type metadata if sharing WeightStore mmap)
+    if (!embed_table_.init_from_gguf(gguf_filepath.c_str(), gctx, mmap_embeddings)) {
         std::fprintf(stderr, "[-] PerceptionPipeline: Failed to initialize embedding table\n");
         gguf_free(gctx);
         return false;
@@ -54,32 +54,44 @@ bool PerceptionPipeline::initialize(const std::string & gguf_filepath) {
 
 bool PerceptionPipeline::process(const std::string & user_prompt, 
                                  PerceptionOutput & output, 
-                                 const std::string & system_prompt) {
+                                 const std::string & system_prompt,
+                                 bool embed_tokens) {
     if (!is_initialized_) {
         std::fprintf(stderr, "[-] PerceptionPipeline: Pipeline is not initialized!\n");
         return false;
     }
 
-    return process_formatted(PromptTemplate::format(config_, user_prompt, system_prompt), output);
+    return process_formatted(PromptTemplate::format(config_, user_prompt, system_prompt), output, embed_tokens);
 }
 
 bool PerceptionPipeline::process_messages(const std::vector<ChatMessage> & messages,
-                                          PerceptionOutput &               output) {
+                                          PerceptionOutput &               output,
+                                          bool                             embed_tokens) {
     if (!is_initialized_) {
         std::fprintf(stderr, "[-] PerceptionPipeline: Pipeline is not initialized!\n");
         return false;
     }
 
-    return process_formatted(PromptTemplate::format_messages(config_, messages), output);
+    return process_formatted(PromptTemplate::format_messages(config_, messages), output, embed_tokens);
 }
 
 bool PerceptionPipeline::process_formatted(const std::string & formatted_text,
-                                           PerceptionOutput &  output) {
-    // Stage 2: Pre-Tokenization Regex Chunker
-    output.chunks = regex_chunker_.split(formatted_text);
+                                           PerceptionOutput &  output,
+                                           bool                embed_tokens) {
+    if (config_.tokenizer_type == TokenizerType::SPM_UNIGRAM) {
+        // SentencePiece / Unigram: full-segment score-based bigram merge with U+2581 ('▁') space escaping
+        output.chunks.clear();
+        if (!formatted_text.empty()) {
+            output.chunks.push_back(formatted_text);
+        }
+        output.token_ids = bpe_engine_.tokenize_spm(formatted_text, config_.add_space_prefix);
+    } else {
+        // Stage 2: Pre-Tokenization Regex Chunker
+        output.chunks = regex_chunker_.split(formatted_text);
 
-    // Stage 3 & 4: Byte-Level BPE Merge Tournament
-    output.token_ids = bpe_engine_.tokenize_chunks(output.chunks);
+        // Stage 3 & 4: Byte-Level BPE Merge Tournament
+        output.token_ids = bpe_engine_.tokenize_chunks(output.chunks);
+    }
 
     // If model has a BOS token and it's not present at pos 0, inject it
     if (config_.bos_token_id >= 0 && (output.token_ids.empty() || output.token_ids[0] != config_.bos_token_id)) {
@@ -99,6 +111,11 @@ bool PerceptionPipeline::process_formatted(const std::string & formatted_text,
     }
 
     // Stage 6, 7, 8: Host-RAM Row Gathering, Dequantization, and Staging Buffer Assembly
+    if (!embed_tokens) {
+        output.H_0.clear();
+        return true;
+    }
+
     output.H_0.resize(output.n_tokens * output.d_model);
 
     // Scaling check (Gemma uses sqrt(d_model), others use 1.0)

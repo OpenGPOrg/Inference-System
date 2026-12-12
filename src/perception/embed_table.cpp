@@ -24,7 +24,7 @@ EmbedTable::~EmbedTable() {
     }
 }
 
-bool EmbedTable::init_from_gguf(const char * filepath, struct gguf_context * gctx) {
+bool EmbedTable::init_from_gguf(const char * filepath, struct gguf_context * gctx, bool mmap_file) {
     if (!filepath || !gctx) return false;
 
     // 1. Find embedding tensor descriptor
@@ -42,6 +42,11 @@ bool EmbedTable::init_from_gguf(const char * filepath, struct gguf_context * gct
 
     row_bytes_ = ggml_row_size(type_, d_model_);
     table_bytes_ = row_bytes_ * vocab_size_;
+
+    if (!mmap_file) {
+        tensor_data_ = nullptr;
+        return true;
+    }
 
     // 2. Open and mmap file for zero-copy Host-RAM reading
     fd_ = open(filepath, O_RDONLY);

@@ -26,6 +26,7 @@ using opengp::reasoner::ReasoningEngine;
 using opengp::reasoner::ReasoningOptions;
 using opengp::reasoner::ReasoningOutput;
 using opengp::reasoner::RopeTypeOverride;
+using opengp::reasoner::SingleNodeLmHeadMode;
 using opengp::responder::LmHeadDevice;
 using opengp::responder::RespondingEngine;
 using opengp::responder::RespondingOptions;
@@ -183,7 +184,7 @@ void print_usage(const char * prog) {
               << "  --top-k <N>              Top-K cutoff (default: 40)\n"
               << "  --top-p <f>              Top-P nucleus cutoff (default: 0.90)\n"
               << "  --min-p <f>              Min-P cutoff (default: 0.05)\n"
-              << "  --repeat-penalty <f>     Repetition penalty (default: 1.10)\n"
+              << "  --repeat-penalty <f>     Repetition penalty (default: 1.00)\n"
               << "  --repeat-last-n <N>      Repetition lookback window (default: 64)\n"
               << "  --seed <N>               PRNG seed (default: 0 = random)\n";
 }
@@ -198,7 +199,9 @@ int main(int argc, char ** argv) {
     size_t            default_max = 512;
     ReasoningOptions  r_opts;
     r_opts.ctx_size               = 4096;
+    r_opts.single_node_lm_head    = SingleNodeLmHeadMode::AUTO;
     RespondingOptions p3_opts;
+    bool              lm_head_explicit = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -242,9 +245,10 @@ int main(int argc, char ** argv) {
             else { std::fprintf(stderr, "Unknown --device '%s'\n", d.c_str()); return 1; }
         } else if (arg == "--lm-head") {
             std::string d = need_val("--lm-head");
-            if      (d == "auto") p3_opts.lm_head_device = LmHeadDevice::AUTO;
-            else if (d == "gpu")  p3_opts.lm_head_device = LmHeadDevice::GPU;
-            else if (d == "cpu")  p3_opts.lm_head_device = LmHeadDevice::CPU;
+            lm_head_explicit = true;
+            if      (d == "auto") { p3_opts.lm_head_device = LmHeadDevice::AUTO; r_opts.single_node_lm_head = SingleNodeLmHeadMode::AUTO; }
+            else if (d == "gpu")  { p3_opts.lm_head_device = LmHeadDevice::GPU;  r_opts.single_node_lm_head = SingleNodeLmHeadMode::GPU; }
+            else if (d == "cpu")  { p3_opts.lm_head_device = LmHeadDevice::CPU;  r_opts.single_node_lm_head = SingleNodeLmHeadMode::CPU; }
             else { std::fprintf(stderr, "Unknown --lm-head '%s'\n", d.c_str()); return 1; }
         } else if (arg == "--kv-precision") {
             std::string p = need_val("--kv-precision");
@@ -275,13 +279,18 @@ int main(int argc, char ** argv) {
         model_name = basename_of(model_path);
     }
 
+    if (r_opts.device == DevicePreference::CPU && !lm_head_explicit) {
+        p3_opts.lm_head_device     = LmHeadDevice::CPU;
+        r_opts.single_node_lm_head = SingleNodeLmHeadMode::CPU;
+    }
+
     std::cout << "=================================================================\n";
     std::cout << "         OPENGP OPENAI-COMPATIBLE SERVER (PHASE 1 -> 3)          \n";
     std::cout << "=================================================================\n";
     std::cout << "Model : " << model_path << " (id: " << model_name << ")\n";
 
     PerceptionPipeline perception;
-    if (!perception.initialize(model_path)) {
+    if (!perception.initialize(model_path, /*mmap_embeddings=*/false)) {
         std::cerr << "[-] Phase 1 (Perception) initialization failed\n";
         return 1;
     }
@@ -291,14 +300,23 @@ int main(int argc, char ** argv) {
         std::cerr << "[-] Phase 2 (Reasoning) initialization failed\n";
         return 1;
     }
+    perception.bind_embed_data(reasoning.get_weight_store().get_host_token_embd_data());
 
-    p3_opts.shared_gpu_backend = reasoning.get_gpu_backend();
-    p3_opts.shared_gpu_label   = reasoning.get_backend_name();
-    p3_opts.shared_is_igpu     = reasoning.is_igpu_active();
     RespondingEngine responding;
-    if (!responding.initialize(model_path, perception, p3_opts)) {
-        std::cerr << "[-] Phase 3 (Responding) initialization failed\n";
-        return 1;
+    if (reasoning.is_lm_head_fused()) {
+        if (!responding.initialize_fused(
+                perception, reasoning.get_weight_store().get_vocab_size(), p3_opts.sampler)) {
+            std::cerr << "[-] Phase 3 (Responding fused) initialization failed\n";
+            return 1;
+        }
+    } else {
+        p3_opts.shared_gpu_backend = reasoning.get_gpu_backend();
+        p3_opts.shared_gpu_label   = reasoning.get_backend_name();
+        p3_opts.shared_is_igpu     = reasoning.is_igpu_active();
+        if (!responding.initialize(model_path, perception, p3_opts)) {
+            std::cerr << "[-] Phase 3 (Responding) initialization failed\n";
+            return 1;
+        }
     }
 
     reasoning.get_config().print_summary();
@@ -309,7 +327,11 @@ int main(int argc, char ** argv) {
               << ws.get_n_streamed_layers() << " streamed)"
               << " | KV=" << std::fixed << std::setprecision(2) << (kv.total_bytes() / (1024.0 * 1024.0))
               << " MB (ctx=" << reasoning.get_ctx_size() << ")\n";
-    std::cout << "[LM Head]   Device : " << responding.get_lm_head().get_backend_name() << "\n";
+    std::cout << "[LM Head]   Device : "
+              << (reasoning.is_lm_head_fused()
+                      ? (reasoning.get_backend_name() + " [fused]")
+                      : responding.get_lm_head().get_backend_name())
+              << "\n";
 
     std::signal(SIGINT,  signal_handler);
     std::signal(SIGTERM, signal_handler);
@@ -412,9 +434,12 @@ int main(int argc, char ** argv) {
         size_t max_stop_len = 0;
         for (const auto & s : stop_seqs) max_stop_len = std::max(max_stop_len, s.size());
 
-        // Phase 1: Format full chat history -> BPE tokens + embeddings
+        const bool lm_fused       = reasoning.is_lm_head_fused();
+        const bool tok_embd_fused = lm_fused && reasoning.is_token_embd_fused();
+
+        // Phase 1: Format full chat history -> BPE/SPM tokens (+ embeddings only if not fused)
         PerceptionOutput p_out;
-        if (!perception.process_messages(messages, p_out) || p_out.n_tokens == 0) {
+        if (!perception.process_messages(messages, p_out, /*embed_tokens=*/!tok_embd_fused) || p_out.n_tokens == 0) {
             conn.send_json(500, "Internal Server Error", make_error_json("Perception pipeline failed", "server_error"));
             return;
         }
@@ -436,7 +461,7 @@ int main(int argc, char ** argv) {
                 ++n_reuse;
             }
             if (n_reuse == p_out.n_tokens && n_reuse > 0) {
-                --n_reuse; // Forward at least 1 token to produce h_last
+                --n_reuse; // Forward at least 1 token to produce h_last / logits
             }
         }
 
@@ -448,14 +473,29 @@ int main(int argc, char ** argv) {
         cached_tokens.clear();
         responding.reset();
 
-        const size_t suffix_len = p_out.n_tokens - n_reuse;
-        const float *   h0_ptr  = p_out.H_0.data() + n_reuse * p_out.d_model;
-        const int32_t * pos_ptr = p_out.pos_ids.data() + n_reuse;
+        const size_t    suffix_len = p_out.n_tokens - n_reuse;
+        const int32_t * tok_ptr    = p_out.token_ids.data() + n_reuse;
+        const float *   h0_ptr     = tok_embd_fused ? nullptr : (p_out.H_0.data() + n_reuse * p_out.d_model);
+        const int32_t * pos_ptr    = p_out.pos_ids.data() + n_reuse;
+
+        const bool use_argmax = lm_fused && responding.is_greedy_argmax_eligible() && reasoning.is_argmax_fused();
+        int32_t    fused_next_id = -1;
+        double     prefill_ms    = 0.0;
 
         ReasoningOutput r_out;
-        if (!reasoning.forward(h0_ptr, pos_ptr, suffix_len, r_out)) {
-            conn.send_json(500, "Internal Server Error", make_error_json("Reasoning prefill failed", "server_error"));
-            return;
+        if (lm_fused) {
+            if (!reasoning.forward_single_node(
+                    tok_ptr, h0_ptr, pos_ptr, suffix_len, use_argmax,
+                    fused_next_id, use_argmax ? nullptr : &responding.logits_buffer(), &prefill_ms)) {
+                conn.send_json(500, "Internal Server Error", make_error_json("Reasoning prefill failed", "server_error"));
+                return;
+            }
+        } else {
+            if (!reasoning.forward(h0_ptr, pos_ptr, suffix_len, r_out)) {
+                conn.send_json(500, "Internal Server Error", make_error_json("Reasoning prefill failed", "server_error"));
+                return;
+            }
+            prefill_ms = r_out.elapsed_ms;
         }
         cached_tokens.assign(p_out.token_ids.begin(), p_out.token_ids.end());
 
@@ -472,8 +512,8 @@ int main(int argc, char ** argv) {
         }
 
         std::vector<int32_t> recent_tokens = p_out.token_ids;
-        std::vector<float>   next_emb(p_out.d_model);
-        const float *        h_last = r_out.H_L.data() + (r_out.n_tokens - 1) * r_out.d_model;
+        std::vector<float>   next_emb(tok_embd_fused ? 0 : p_out.d_model);
+        const float *        h_last = lm_fused ? nullptr : (r_out.H_L.data() + (r_out.n_tokens - 1) * r_out.d_model);
         ReasoningOutput      step_out;
 
         std::string full_reply;
@@ -494,8 +534,12 @@ int main(int argc, char ** argv) {
 
         auto t_dec_start = std::chrono::high_resolution_clock::now();
 
+        if (lm_fused && !use_argmax) {
+            fused_next_id = responding.sample_from_logits(responding.logits_buffer(), recent_tokens);
+        }
+
         for (size_t step = 0; step < max_tokens && client_alive && !g_stop_server.load(); ++step) {
-            int32_t next_id = responding.sample_next(h_last, recent_tokens);
+            int32_t next_id = lm_fused ? fused_next_id : responding.sample_next(h_last, recent_tokens);
             if (next_id < 0 || responding.is_stop_token(next_id)) {
                 finish_reason = "stop";
                 break;
@@ -538,17 +582,30 @@ int main(int argc, char ** argv) {
                 break;
             }
 
-            if (!perception.embed_token(next_id, next_emb.data())) {
+            if (!tok_embd_fused && !perception.embed_token(next_id, next_emb.data())) {
                 finish_reason = "stop";
                 break;
             }
             const int32_t next_pos = static_cast<int32_t>(reasoning.get_kv_cache().get_n_past());
-            if (!reasoning.forward(next_emb.data(), &next_pos, 1, step_out)) {
-                finish_reason = "stop";
-                break;
+            if (lm_fused) {
+                int32_t arg_out = -1;
+                if (!reasoning.forward_single_node(
+                        &next_id, tok_embd_fused ? nullptr : next_emb.data(), &next_pos, 1,
+                        use_argmax, arg_out, use_argmax ? nullptr : &responding.logits_buffer(), nullptr)) {
+                    finish_reason = "stop";
+                    break;
+                }
+                fused_next_id = use_argmax
+                                    ? arg_out
+                                    : responding.sample_from_logits(responding.logits_buffer(), recent_tokens);
+            } else {
+                if (!reasoning.forward(next_emb.data(), &next_pos, 1, step_out)) {
+                    finish_reason = "stop";
+                    break;
+                }
+                h_last = step_out.H_L.data();
             }
             cached_tokens.push_back(next_id);
-            h_last = step_out.H_L.data();
         }
 
         std::string tail = responding.flush();
@@ -575,7 +632,7 @@ int main(int argc, char ** argv) {
 
         auto   t_dec_end = std::chrono::high_resolution_clock::now();
         double dec_ms    = std::chrono::duration<double, std::milli>(t_dec_end - t_dec_start).count();
-        double pref_tps  = (r_out.elapsed_ms > 0.0) ? (suffix_len * 1000.0 / r_out.elapsed_ms) : 0.0;
+        double pref_tps  = (prefill_ms > 0.0) ? (suffix_len * 1000.0 / prefill_ms) : 0.0;
         double dec_tps   = (dec_ms > 0.0) ? (gen_tokens * 1000.0 / dec_ms) : 0.0;
 
         std::cout << "[Req #" << req_seq << "] msgs=" << messages.size()

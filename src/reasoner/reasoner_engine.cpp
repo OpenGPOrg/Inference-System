@@ -61,7 +61,24 @@ ReasoningEngine::~ReasoningEngine() {
     cleanup();
 }
 
+void ReasoningEngine::sync_pending_async() {
+    if (async_decode_in_flight_) {
+        if (backend_) {
+            ggml_backend_synchronize(backend_);
+        }
+        async_decode_in_flight_ = false;
+    }
+}
+
+int ReasoningEngine::active_pad_kv_stride() const {
+    if (!gpu_use_flash_attn_) return 0;
+    if (backend_kind_ == GpuBackendKind::CUDA) return 256;
+    if (backend_kind_ == GpuBackendKind::VULKAN && gpu_use_set_rows_) return 64;
+    return 0;
+}
+
 void ReasoningEngine::invalidate_decode_cache() {
+    sync_pending_async();
     if (decode_cache_.gctx) {
         ggml_free(decode_cache_.gctx);
         decode_cache_.gctx = nullptr;
@@ -69,11 +86,16 @@ void ReasoningEngine::invalidate_decode_cache() {
     decode_cache_.io               = LayerGraphIO{};
     decode_cache_.n_fused          = 0;
     decode_cache_.apply_final_norm = false;
+    decode_cache_.use_token_embd   = false;
+    decode_cache_.last_token_only  = false;
+    decode_cache_.fuse_lm_head     = false;
+    decode_cache_.compute_argmax   = false;
     decode_cache_.n_kv_read        = 0;
     decode_cache_.allocated        = false;
 }
 
 void ReasoningEngine::cleanup() {
+    sync_pending_async();
     invalidate_decode_cache();
     if (gallocr_) {
         ggml_gallocr_free(gallocr_);
@@ -95,16 +117,19 @@ void ReasoningEngine::cleanup() {
         gguf_free(gctx_);
         gctx_ = nullptr;
     }
-    backend_kind_       = GpuBackendKind::NONE;
-    is_gpu_             = false;
-    is_igpu_            = false;
-    all_standard_attn_  = true;
-    gpu_use_flash_attn_ = false;
-    gpu_use_swiglu_     = false;
-    gpu_use_set_rows_   = false;
-    is_initialized_     = false;
-    active_ctx_size_    = 0;
-    peak_scratch_bytes_ = 0;
+    backend_kind_         = GpuBackendKind::NONE;
+    is_gpu_               = false;
+    is_igpu_              = false;
+    all_standard_attn_    = true;
+    gpu_use_flash_attn_   = false;
+    gpu_use_swiglu_       = false;
+    gpu_use_set_rows_     = false;
+    use_fused_lm_head_    = false;
+    use_fused_token_embd_ = false;
+    use_fused_argmax_     = false;
+    is_initialized_       = false;
+    active_ctx_size_      = 0;
+    peak_scratch_bytes_   = 0;
 }
 
 bool ReasoningEngine::init_backend() {
@@ -162,9 +187,12 @@ bool ReasoningEngine::init_backend() {
 }
 
 void ReasoningEngine::probe_gpu_fused_ops() {
-    gpu_use_flash_attn_ = false;
-    gpu_use_swiglu_     = false;
-    gpu_use_set_rows_   = false;
+    gpu_use_flash_attn_   = false;
+    gpu_use_swiglu_       = false;
+    gpu_use_set_rows_     = false;
+    use_fused_lm_head_    = false;
+    use_fused_token_embd_ = false;
+    use_fused_argmax_     = false;
     const int n_fused_candidates = is_gpu_ ? weights_.get_n_resident_layers() : layer_range_.count();
     if (!backend_ || layer_range_.count() <= 0 || n_fused_candidates <= 0) {
         return;
@@ -190,10 +218,12 @@ void ReasoningEngine::probe_gpu_fused_ops() {
     const size_t probe_graph_cap =
         std::max<size_t>(GGML_DEFAULT_GRAPH_SIZE, static_cast<size_t>(probe_count) * 96 + 64);
     const size_t probe_ctx_bytes =
-        ggml_tensor_overhead() * (static_cast<size_t>(probe_count) * 112 + 64) +
+        ggml_tensor_overhead() * (static_cast<size_t>(probe_count) * 112 + 128) +
         ggml_graph_overhead_custom(probe_graph_cap, /*grads=*/false);
 
-    auto probe_fused_variant = [&](bool try_fa, bool try_swiglu, bool try_set_rows) -> bool {
+    auto probe_fused_variant = [&](bool try_fa, bool try_swiglu, bool try_set_rows,
+                                   bool try_token_embd = false, bool try_lm_head = false,
+                                   bool try_argmax = false) -> bool {
         for (int n_tok = 1; n_tok <= max_probe_tokens; ++n_tok) {
             struct ggml_context * gctx = ggml_init({ probe_ctx_bytes, nullptr, true });
             if (!gctx) return false;
@@ -201,10 +231,22 @@ void ReasoningEngine::probe_gpu_fused_ops() {
             fopts.use_flash_attn   = try_fa;
             fopts.use_swiglu       = try_swiglu;
             fopts.use_set_rows     = try_set_rows;
-            fopts.apply_final_norm = false;
-            fopts.pad_kv_stride    = (backend_kind_ == GpuBackendKind::CUDA && try_fa) ? 256 : 0;
+            fopts.apply_final_norm = try_lm_head;
+            fopts.pad_kv_stride    = (backend_kind_ == GpuBackendKind::CUDA && try_fa)
+                                         ? 256
+                                         : ((backend_kind_ == GpuBackendKind::VULKAN && try_fa && try_set_rows) ? 64 : 0);
+            if (try_token_embd) {
+                fopts.token_embd = weights_.get_token_embd();
+                fopts.embd_scale = config_.embd_scale();
+            }
+            if (try_lm_head) {
+                fopts.last_token_only = true;
+                fopts.lm_head         = weights_.get_lm_head();
+                fopts.compute_argmax  = try_argmax;
+            }
             LayerGraphIO io = build_fused_layers_graph(
-                gctx, config_, probe_layers, weights_.get_rope_freqs(), nullptr, kv_cache_,
+                gctx, config_, probe_layers, weights_.get_rope_freqs(),
+                try_lm_head ? weights_.get_output_norm() : nullptr, kv_cache_,
                 &recurrent_cache_, n_tok, 0, fopts);
             const bool ok = graph_ops_supported(backend_, io.graph, "gpu fused probe", nullptr);
             ggml_free(gctx);
@@ -219,10 +261,34 @@ void ReasoningEngine::probe_gpu_fused_ops() {
         }
         gpu_use_swiglu_   = probe_fused_variant(gpu_use_flash_attn_, /*try_swiglu=*/true, /*try_set_rows=*/false);
         gpu_use_set_rows_ = probe_fused_variant(gpu_use_flash_attn_, gpu_use_swiglu_, /*try_set_rows=*/true);
+
+        const bool all_layers_fused =
+            (n_fused_candidates == config_.n_layers) &&
+            (layer_range_.start == 0 && layer_range_.end == config_.n_layers) &&
+            layer_range_.should_apply_final_norm(config_.n_layers);
+
+        if (all_layers_fused && weights_.is_lm_head_on_backend() && weights_.get_lm_head() != nullptr) {
+            use_fused_lm_head_ = probe_fused_variant(
+                gpu_use_flash_attn_, gpu_use_swiglu_, gpu_use_set_rows_,
+                /*try_token_embd=*/false, /*try_lm_head=*/true, /*try_argmax=*/false);
+            if (use_fused_lm_head_) {
+                use_fused_argmax_ = probe_fused_variant(
+                    gpu_use_flash_attn_, gpu_use_swiglu_, gpu_use_set_rows_,
+                    /*try_token_embd=*/false, /*try_lm_head=*/true, /*try_argmax=*/true);
+                if (weights_.is_token_embd_on_backend() && weights_.get_token_embd() != nullptr) {
+                    use_fused_token_embd_ = probe_fused_variant(
+                        gpu_use_flash_attn_, gpu_use_swiglu_, gpu_use_set_rows_,
+                        /*try_token_embd=*/true, /*try_lm_head=*/true, /*try_argmax=*/use_fused_argmax_);
+                }
+            }
+        }
     } catch (...) {
-        gpu_use_flash_attn_ = false;
-        gpu_use_swiglu_     = false;
-        gpu_use_set_rows_   = false;
+        gpu_use_flash_attn_   = false;
+        gpu_use_swiglu_       = false;
+        gpu_use_set_rows_     = false;
+        use_fused_lm_head_    = false;
+        use_fused_token_embd_ = false;
+        use_fused_argmax_     = false;
     }
 }
 
@@ -443,7 +509,8 @@ bool ReasoningEngine::initialize_impl(const std::string &      gguf_filepath,
             weight_vram_budget           = (usable_vram > scratch_reserve) ? (usable_vram - scratch_reserve) : (usable_vram / 2);
         }
 
-        if (!weights_.init(gguf_filepath, gctx_, config_, layer_range_, backend_, is_gpu_, weight_vram_budget)) {
+        if (!weights_.init(gguf_filepath, gctx_, config_, layer_range_, backend_, is_gpu_,
+                           weight_vram_budget, options_.single_node_lm_head, is_vulkan_igpu)) {
             return fallback_to_cpu("Vulkan weight allocation failed");
         }
 
@@ -507,7 +574,16 @@ void ReasoningEngine::reserve_fused_scratch() {
         fopts.use_swiglu       = gpu_use_swiglu_;
         fopts.use_set_rows     = gpu_use_set_rows_;
         fopts.apply_final_norm = apply_final_norm;
-        fopts.pad_kv_stride    = (backend_kind_ == GpuBackendKind::CUDA && gpu_use_flash_attn_) ? 256 : 0;
+        fopts.pad_kv_stride    = active_pad_kv_stride();
+        if (use_fused_lm_head_) {
+            fopts.last_token_only = true;
+            fopts.lm_head         = weights_.get_lm_head();
+            fopts.compute_argmax  = use_fused_argmax_;
+            if (use_fused_token_embd_) {
+                fopts.token_embd = weights_.get_token_embd();
+                fopts.embd_scale = config_.embd_scale();
+            }
+        }
 
         LayerGraphIO io = build_fused_layers_graph(
             gctx, config_, resident_layers, weights_.get_rope_freqs(),
@@ -524,6 +600,7 @@ void ReasoningEngine::reserve_fused_scratch() {
 }
 
 void ReasoningEngine::reset_kv_cache() {
+    sync_pending_async();
     kv_cache_.reset();
     recurrent_cache_.reset();
 }
@@ -616,7 +693,7 @@ bool ReasoningEngine::forward_gpu_fused_prefix(int             n_fused,
     fopts.use_swiglu       = gpu_use_swiglu_;
     fopts.use_set_rows     = gpu_use_set_rows_;
     fopts.apply_final_norm = apply_final_norm;
-    fopts.pad_kv_stride    = (backend_kind_ == GpuBackendKind::CUDA && gpu_use_flash_attn_) ? 256 : 0;
+    fopts.pad_kv_stride    = active_pad_kv_stride();
 
     int desired_n_kv_read = static_cast<int>(n_total);
     if (fopts.use_flash_attn && fopts.pad_kv_stride > 0) {
@@ -627,7 +704,7 @@ bool ReasoningEngine::forward_gpu_fused_prefix(int             n_fused,
         }
     }
 
-    // Reuse cached 1-token decode graph when topology & KV read length are invariant (enables CUDA Graphs)
+    // Reuse cached 1-token decode graph when topology & KV read length are invariant (CUDA Graphs / Vulkan)
     const bool can_cache_decode = (n_tokens == 1 && fopts.use_set_rows && fopts.pad_kv_stride > 0);
 
     struct ggml_context * temp_gctx = nullptr;
@@ -652,6 +729,10 @@ bool ReasoningEngine::forward_gpu_fused_prefix(int             n_fused,
             decode_cache_.gctx != nullptr &&
             decode_cache_.n_fused == n_fused &&
             decode_cache_.apply_final_norm == apply_final_norm &&
+            !decode_cache_.use_token_embd &&
+            !decode_cache_.last_token_only &&
+            !decode_cache_.fuse_lm_head &&
+            !decode_cache_.compute_argmax &&
             decode_cache_.n_kv_read == desired_n_kv_read;
 
         if (!shape_match) {
@@ -666,6 +747,10 @@ bool ReasoningEngine::forward_gpu_fused_prefix(int             n_fused,
                 kv_cache_, &recurrent_cache_, 1, static_cast<int>(n_past), fopts);
             decode_cache_.n_fused          = n_fused;
             decode_cache_.apply_final_norm = apply_final_norm;
+            decode_cache_.use_token_embd   = false;
+            decode_cache_.last_token_only  = false;
+            decode_cache_.fuse_lm_head     = false;
+            decode_cache_.compute_argmax   = false;
             decode_cache_.n_kv_read        = desired_n_kv_read;
             decode_cache_.allocated        = false;
         }
@@ -773,6 +858,7 @@ bool ReasoningEngine::forward(const float *     H_0,
                               const int32_t *   pos_ids,
                               size_t            n_tokens,
                               ReasoningOutput & output) {
+    sync_pending_async();
     if (!is_initialized_ || !H_0 || !pos_ids || n_tokens == 0) {
         return false;
     }
@@ -987,7 +1073,7 @@ bool ReasoningEngine::forward_packet(const ActivationPacket & in,
 
 bool ReasoningEngine::compute_logits_for_vector(const float *        hidden_vec,
                                                 std::vector<float> & out_logits) const {
-    const struct ggml_tensor * lm_head = weights_.get_lm_head();
+    const struct ggml_tensor * lm_head = weights_.get_host_lm_head();
     if (!is_initialized_ || !hidden_vec || !lm_head) return false;
 
     // Run lightweight 1-row CPU projection directly against mmap'd output.weight (0 VRAM cost)
@@ -1021,6 +1107,326 @@ bool ReasoningEngine::compute_logits_for_vector(const float *        hidden_vec,
     ggml_free(ctx);
     ggml_backend_free(cpu);
     return ok;
+}
+
+bool ReasoningEngine::execute_single_node_chunk(const int32_t *      token_ids,
+                                                const float *        H_in,
+                                                const int32_t *      pos_ids,
+                                                size_t               n_tokens,
+                                                size_t               n_past,
+                                                bool                 with_tail,
+                                                bool                 want_argmax,
+                                                bool                 sync_now,
+                                                int32_t *            out_argmax_id,
+                                                std::vector<float> * out_logits) {
+    if (!is_initialized_ || !use_fused_lm_head_ || !pos_ids || n_tokens == 0) {
+        return false;
+    }
+
+    const bool use_tok_embd = use_fused_token_embd_ && (token_ids != nullptr);
+    if (!use_tok_embd && !H_in) {
+        return false;
+    }
+
+    const int    n_fused = config_.n_layers;
+    const size_t d_model = static_cast<size_t>(config_.d_model);
+    const size_t n_total = n_past + n_tokens;
+    const bool   do_argmax = with_tail && want_argmax && use_fused_argmax_;
+
+    if (with_tail) {
+        if (do_argmax && !out_argmax_id) return false;
+        if (!do_argmax && !out_logits) return false;
+    }
+
+    FusedGraphOptions fopts;
+    fopts.use_flash_attn   = gpu_use_flash_attn_;
+    fopts.use_swiglu       = gpu_use_swiglu_;
+    fopts.use_set_rows     = gpu_use_set_rows_;
+    fopts.apply_final_norm = with_tail;
+    fopts.pad_kv_stride    = active_pad_kv_stride();
+    if (use_tok_embd) {
+        fopts.token_embd = weights_.get_token_embd();
+        fopts.embd_scale = config_.embd_scale();
+    }
+    if (with_tail) {
+        fopts.last_token_only = true;
+        fopts.lm_head         = weights_.get_lm_head();
+        fopts.compute_argmax  = do_argmax;
+    }
+
+    int desired_n_kv_read = static_cast<int>(n_total);
+    if (fopts.use_flash_attn && fopts.pad_kv_stride > 0) {
+        const int padded = ((static_cast<int>(n_total) + fopts.pad_kv_stride - 1) / fopts.pad_kv_stride) *
+                           fopts.pad_kv_stride;
+        if (static_cast<size_t>(padded) <= kv_cache_.get_capacity()) {
+            desired_n_kv_read = padded;
+        }
+    }
+
+    const bool can_cache_decode = (n_tokens == 1 && with_tail && fopts.use_set_rows && fopts.pad_kv_stride > 0);
+    if (!sync_now && !can_cache_decode) {
+        // Asynchronous execution requires persistent graph metadata in decode_cache_
+        return false;
+    }
+
+    struct ggml_context * temp_gctx = nullptr;
+    LayerGraphIO *        io_ptr    = nullptr;
+    LayerGraphIO          temp_io;
+
+    auto build_resident_list = [&]() {
+        std::vector<const LayerWeights *> resident_layers;
+        resident_layers.reserve(static_cast<size_t>(n_fused));
+        for (int l = 0; l < n_fused; ++l) {
+            resident_layers.push_back(&weights_.prepare_layer(l));
+        }
+        return resident_layers;
+    };
+
+    const size_t graph_cap = std::max<size_t>(GGML_DEFAULT_GRAPH_SIZE, static_cast<size_t>(n_fused) * 96 + 64);
+    const size_t ctx_bytes = ggml_tensor_overhead() * (static_cast<size_t>(n_fused) * 112 + 160) +
+                             ggml_graph_overhead_custom(graph_cap, /*grads=*/false);
+
+    if (can_cache_decode) {
+        const bool shape_match =
+            decode_cache_.gctx != nullptr &&
+            decode_cache_.n_fused == n_fused &&
+            decode_cache_.apply_final_norm == fopts.apply_final_norm &&
+            decode_cache_.use_token_embd == use_tok_embd &&
+            decode_cache_.last_token_only == fopts.last_token_only &&
+            decode_cache_.fuse_lm_head == (fopts.lm_head != nullptr) &&
+            decode_cache_.compute_argmax == do_argmax &&
+            decode_cache_.n_kv_read == desired_n_kv_read;
+
+        if (!shape_match) {
+            invalidate_decode_cache();
+            decode_cache_.gctx = ggml_init({ ctx_bytes, nullptr, true });
+            if (!decode_cache_.gctx) return false;
+
+            std::vector<const LayerWeights *> resident_layers = build_resident_list();
+            decode_cache_.io = build_fused_layers_graph(
+                decode_cache_.gctx, config_, resident_layers, weights_.get_rope_freqs(),
+                weights_.get_output_norm(),
+                kv_cache_, &recurrent_cache_, 1, static_cast<int>(n_past), fopts);
+            decode_cache_.n_fused          = n_fused;
+            decode_cache_.apply_final_norm = fopts.apply_final_norm;
+            decode_cache_.use_token_embd   = use_tok_embd;
+            decode_cache_.last_token_only  = fopts.last_token_only;
+            decode_cache_.fuse_lm_head     = (fopts.lm_head != nullptr);
+            decode_cache_.compute_argmax   = do_argmax;
+            decode_cache_.n_kv_read        = desired_n_kv_read;
+            decode_cache_.allocated        = false;
+        }
+
+        if (!decode_cache_.allocated) {
+            if (!ggml_gallocr_alloc_graph(gallocr_, decode_cache_.io.graph)) {
+                std::fprintf(stderr, "[-] ReasoningEngine: ggml_gallocr_alloc_graph failed for monolithic decode graph\n");
+                invalidate_decode_cache();
+                ggml_gallocr_free(gallocr_);
+                gallocr_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
+                return false;
+            }
+            peak_scratch_bytes_     = std::max(peak_scratch_bytes_, ggml_gallocr_get_buffer_size(gallocr_, 0));
+            decode_cache_.allocated = true;
+        }
+        io_ptr = &decode_cache_.io;
+    } else {
+        decode_cache_.allocated = false;
+        temp_gctx = ggml_init({ ctx_bytes, nullptr, true });
+        if (!temp_gctx) return false;
+
+        std::vector<const LayerWeights *> resident_layers = build_resident_list();
+        temp_io = build_fused_layers_graph(
+            temp_gctx, config_, resident_layers, weights_.get_rope_freqs(),
+            with_tail ? weights_.get_output_norm() : nullptr,
+            kv_cache_, &recurrent_cache_, static_cast<int>(n_tokens), static_cast<int>(n_past), fopts);
+
+        if (!ggml_gallocr_alloc_graph(gallocr_, temp_io.graph)) {
+            std::fprintf(stderr, "[-] ReasoningEngine: ggml_gallocr_alloc_graph failed for monolithic fused graph\n");
+            ggml_gallocr_free(gallocr_);
+            gallocr_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
+            ggml_free(temp_gctx);
+            return false;
+        }
+        peak_scratch_bytes_ = std::max(peak_scratch_bytes_, ggml_gallocr_get_buffer_size(gallocr_, 0));
+        io_ptr = &temp_io;
+    }
+
+    LayerGraphIO & io = *io_ptr;
+
+    try {
+        if (io.token_ids) {
+            ggml_backend_tensor_set_async(backend_, io.token_ids, token_ids, 0, n_tokens * sizeof(int32_t));
+        } else if (io.H_in) {
+            ggml_backend_tensor_set_async(backend_, io.H_in, H_in, 0, n_tokens * d_model * sizeof(float));
+        }
+
+        if (io.pos_ids) {
+            ggml_backend_tensor_set_async(backend_, io.pos_ids, pos_ids, 0, n_tokens * sizeof(int32_t));
+        }
+
+        if (io.kv_row_idx) {
+            kv_row_idx_buf_.resize(n_tokens);
+            for (size_t i = 0; i < n_tokens; ++i) {
+                kv_row_idx_buf_[i] = static_cast<int64_t>(n_past + i);
+            }
+            ggml_backend_tensor_set_async(
+                backend_, io.kv_row_idx, kv_row_idx_buf_.data(), 0, n_tokens * sizeof(int64_t));
+        }
+
+        if (io.kq_mask) {
+            const size_t n_kv_read  = static_cast<size_t>(io.kq_mask->ne[0]);
+            const size_t mask_elems = n_kv_read * n_tokens;
+            if (io.kq_mask->type == GGML_TYPE_F16) {
+                const ggml_fp16_t zero_h    = ggml_fp32_to_fp16(0.0f);
+                const ggml_fp16_t neg_inf_h = ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
+                mask_f16_buf_.assign(mask_elems, neg_inf_h);
+                for (size_t i = 0; i < n_tokens; ++i) {
+                    const size_t unmasked = std::min(n_kv_read, n_past + i + 1);
+                    std::fill_n(mask_f16_buf_.data() + i * n_kv_read, unmasked, zero_h);
+                }
+                ggml_backend_tensor_set_async(
+                    backend_, io.kq_mask, mask_f16_buf_.data(), 0, mask_elems * sizeof(ggml_fp16_t));
+            } else {
+                mask_f32_buf_.assign(mask_elems, -std::numeric_limits<float>::infinity());
+                for (size_t i = 0; i < n_tokens; ++i) {
+                    const size_t unmasked = std::min(n_kv_read, n_past + i + 1);
+                    std::fill_n(mask_f32_buf_.data() + i * n_kv_read, unmasked, 0.0f);
+                }
+                ggml_backend_tensor_set_async(
+                    backend_, io.kq_mask, mask_f32_buf_.data(), 0, mask_elems * sizeof(float));
+            }
+        }
+
+        if (ggml_backend_graph_compute_async(backend_, io.graph) != GGML_STATUS_SUCCESS) {
+            std::fprintf(stderr, "[-] ReasoningEngine: Monolithic fused graph execution failed\n");
+            if (temp_gctx) ggml_free(temp_gctx);
+            return false;
+        }
+
+        if (with_tail) {
+            if (do_argmax) {
+                ggml_backend_tensor_get_async(backend_, io.argmax_out, out_argmax_id, 0, sizeof(int32_t));
+            } else {
+                const size_t vocab = weights_.get_vocab_size();
+                out_logits->resize(vocab);
+                ggml_backend_tensor_get_async(backend_, io.logits, out_logits->data(), 0, vocab * sizeof(float));
+            }
+        }
+
+        if (sync_now) {
+            ggml_backend_synchronize(backend_);
+        }
+    } catch (const std::exception & e) {
+        std::fprintf(stderr, "[-] ReasoningEngine: Monolithic graph exception: %s\n", e.what());
+        if (temp_gctx) ggml_free(temp_gctx);
+        return false;
+    } catch (...) {
+        std::fprintf(stderr, "[-] ReasoningEngine: Unknown monolithic graph exception\n");
+        if (temp_gctx) ggml_free(temp_gctx);
+        return false;
+    }
+
+    if (temp_gctx) ggml_free(temp_gctx);
+    return true;
+}
+
+bool ReasoningEngine::forward_single_node(const int32_t *      token_ids,
+                                          const float *        H_0,
+                                          const int32_t *      pos_ids,
+                                          size_t               n_tokens,
+                                          bool                 want_argmax,
+                                          int32_t &            out_argmax_id,
+                                          std::vector<float> * out_logits,
+                                          double *             out_elapsed_ms) {
+    sync_pending_async();
+    if (!is_initialized_ || !use_fused_lm_head_ || !pos_ids || n_tokens == 0) {
+        return false;
+    }
+
+    const size_t n_past0 = kv_cache_.get_n_past();
+    if (n_past0 + n_tokens > kv_cache_.get_capacity()) {
+        std::fprintf(stderr, "[-] ReasoningEngine: Context limit reached (%zu > %zu tokens)\n",
+                     n_past0 + n_tokens, kv_cache_.get_capacity());
+        return false;
+    }
+
+    auto t_start = std::chrono::high_resolution_clock::now();
+
+    constexpr size_t kPrefillChunkSize = 512;
+    const size_t d_model = static_cast<size_t>(config_.d_model);
+    out_argmax_id = -1;
+
+    for (size_t offset = 0; offset < n_tokens; offset += kPrefillChunkSize) {
+        const size_t chunk    = std::min(kPrefillChunkSize, n_tokens - offset);
+        const bool   is_final = (offset + chunk == n_tokens);
+        const size_t cur_past = kv_cache_.get_n_past();
+
+        const int32_t * tok_ptr = token_ids ? (token_ids + offset) : nullptr;
+        const float *   h_ptr   = H_0 ? (H_0 + offset * d_model) : nullptr;
+        const int32_t * p_ptr   = pos_ids + offset;
+
+        if (!execute_single_node_chunk(tok_ptr, h_ptr, p_ptr, chunk, cur_past,
+                                       /*with_tail=*/is_final, want_argmax, /*sync_now=*/true,
+                                       &out_argmax_id, out_logits)) {
+            return false;
+        }
+        kv_cache_.advance(chunk);
+    }
+
+    if (out_elapsed_ms) {
+        auto t_end      = std::chrono::high_resolution_clock::now();
+        *out_elapsed_ms = std::chrono::duration<double, std::milli>(t_end - t_start).count();
+    }
+    return true;
+}
+
+bool ReasoningEngine::enqueue_decode_single_node_argmax(int32_t       token_id,
+                                                        const float * H_0_single,
+                                                        int32_t       pos_id) {
+    sync_pending_async();
+    if (!is_initialized_ || !is_gpu_ || !use_fused_lm_head_ || !use_fused_argmax_) {
+        return false;
+    }
+
+    const size_t n_past = kv_cache_.get_n_past();
+    if (n_past + 1 > kv_cache_.get_capacity()) {
+        return false;
+    }
+
+    // If cached decode graph is unavailable (e.g., backend without set_rows or pad_kv_stride == 0),
+    // execute synchronously and stash the result so wait_decode_single_node_argmax() works uniformly.
+    const bool can_async = gpu_use_set_rows_ && (active_pad_kv_stride() > 0);
+    pending_token_id_  = token_id;
+    pending_pos_id_    = pos_id;
+    pending_argmax_id_ = -1;
+
+    const float * h_src = nullptr;
+    if (!use_fused_token_embd_) {
+        if (!H_0_single) return false;
+        const size_t d_model = static_cast<size_t>(config_.d_model);
+        pending_h_in_.assign(H_0_single, H_0_single + d_model);
+        h_src = pending_h_in_.data();
+    }
+
+    if (!execute_single_node_chunk(&pending_token_id_, h_src, &pending_pos_id_,
+                                   1, n_past, /*with_tail=*/true, /*want_argmax=*/true,
+                                   /*sync_now=*/!can_async, &pending_argmax_id_, nullptr)) {
+        return false;
+    }
+
+    kv_cache_.advance(1);
+    async_decode_in_flight_ = true;
+    return true;
+}
+
+bool ReasoningEngine::wait_decode_single_node_argmax(int32_t & out_argmax_id) {
+    if (!async_decode_in_flight_) {
+        return false;
+    }
+    ggml_backend_synchronize(backend_);
+    async_decode_in_flight_ = false;
+    out_argmax_id = pending_argmax_id_;
+    return out_argmax_id >= 0;
 }
 
 } // namespace reasoner

@@ -9,6 +9,7 @@ bool RespondingEngine::initialize(const std::string &                    gguf_fi
                                   const perception::PerceptionPipeline & perception,
                                   const RespondingOptions &              options) {
     is_initialized_ = false;
+    fused_mode_     = false;
 
     if (!lm_head_.init(gguf_filepath, options.lm_head_device,
                        options.gpu_device_id, options.n_threads,
@@ -26,13 +27,28 @@ bool RespondingEngine::initialize(const std::string &                    gguf_fi
     return true;
 }
 
+bool RespondingEngine::initialize_fused(const perception::PerceptionPipeline & perception,
+                                        size_t                                 vocab_size,
+                                        const SamplerConfig &                  sampler_cfg) {
+    is_initialized_ = false;
+    fused_mode_     = true;
+    if (vocab_size == 0) return false;
+
+    sampler_.configure(sampler_cfg);
+    detokenizer_.init(perception.get_config(), perception.get_bpe_engine());
+    eot_token_ids_ = perception.get_config().eot_token_ids;
+    logits_buf_.resize(vocab_size);
+
+    is_initialized_ = true;
+    return true;
+}
+
 int32_t RespondingEngine::sample_next(const float *                hidden_vec,
                                       const std::vector<int32_t> & recent_tokens) {
-    if (!is_initialized_ || !hidden_vec) return -1;
+    if (!is_initialized_ || fused_mode_ || !hidden_vec) return -1;
 
     // Fast path: on-device greedy argmax (4-byte readback instead of full FP32 vocab logits)
-    const SamplerConfig & scfg = sampler_.get_config();
-    if (scfg.temperature <= 0.0f && scfg.repeat_penalty <= 1.0f && lm_head_.supports_argmax()) {
+    if (is_greedy_argmax_eligible() && lm_head_.supports_argmax()) {
         int32_t tid = lm_head_.project_argmax(hidden_vec);
         if (tid >= 0) return tid;
     }
@@ -41,6 +57,12 @@ int32_t RespondingEngine::sample_next(const float *                hidden_vec,
         return -1;
     }
     return sampler_.sample(logits_buf_, recent_tokens);
+}
+
+int32_t RespondingEngine::sample_from_logits(std::vector<float> &         logits,
+                                             const std::vector<int32_t> & recent_tokens) {
+    if (!is_initialized_ || logits.empty()) return -1;
+    return sampler_.sample(logits, recent_tokens);
 }
 
 bool RespondingEngine::is_stop_token(int32_t token_id) const {
